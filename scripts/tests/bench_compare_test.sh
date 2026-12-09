@@ -2,10 +2,14 @@
 # Regression tests for scripts/bench_compare.sh.
 #
 # Runs the harness against stub binaries (no model, no build, no AVX2 needed)
-# and asserts the behaviour that the review flagged:
+# and pins the harness's contracts:
 #   * the tg column decodes from a one-token seed (matched cached context)
-#   * samples are validated against the requested pp/ng counts and thread count
-#   * unsupported ranges are rejected before anything runs
+#   * a sample must match the requested counts and thread count, and its rate
+#     must agree with the elapsed time it printed
+#   * workloads the binaries cannot measure are rejected before launch: -n 1,
+#     -t over MAX_THREADS, counts over the buffer sizes
+#   * a llama-bench row that failed validation is never restored from the
+#     markdown fallback
 #   * --dry-run works with unbuilt binaries
 #
 # Usage: scripts/tests/bench_compare_test.sh [-v]
