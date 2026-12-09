@@ -4,25 +4,48 @@
 # benchmark on ANY machine, and emit a ready-to-paste markdown table.
 #
 # Answers the standing request in issue #8 ("Request: llama-bench command and
-# script for the Q8_0 comparison table") with a script instead of a table:
-#   * llama.cpp side:  llama-bench -p 34 -n 64 -r 3 -ngl 0 (avg ± sd from its
-#     own repetitions; JSON parsed when python3 is present, markdown table
-#     parsed by HEADER COLUMN NAME otherwise)
-#   * llm.asm side:    asm-llm --tokens <exact prompt ids> -n 64, one run per
-#     repetition, decode tok/s parsed from that repetition's own
-#     "[asm-llm] decode :" performance line; mean ± sd computed here with awk
-#   * both sides use the SAME prompt token count and generated token count,
-#     so the decode (tg) column is directly comparable token-for-token.
+# script for the Q8_0 comparison table") with a script instead of a table.
 #
-# Prefill is intentionally NOT scored. Main now carries batched prefill
-# (streaming each weight row once per 32-token chunk) and llama.cpp
-# batch-prefills through batched GEMM, so a pp number compares two different
-# batch shapes rather than two implementations of one workload. The
-# decodable claim — "tg tok/s" — is what this table certifies.
+# MATCHED WORKLOADS (one definition per column, identical work on both sides)
+# -------------------------------------------------------------------------
+#   pp  : PP raw token ids, fed as ONE prompt into an EMPTY kv cache.
+#   tg  : NG tokens generated from an (almost) EMPTY kv cache:
+#           - llama-bench tg row: n_prompt=0, decode starts at position 0
+#           - asm-llm: a ONE-token seed prompt, so the first timed forward
+#             pass runs at position 1
+#         Residual asymmetry: 1 cached position on the asm side vs 0 on the
+#         llama.cpp side, i.e. one position out of NG — not PP.
+#         Decoding after a PP-token prompt is NOT used for the tg column:
+#         attention cost grows with cached length, so a PP-prefilled asm run
+#         would be timed against a llama.cpp run that never saw that context.
+#         This is the CPU mirror of the convention already used by
+#         00-engine/kernels/sm86/dense/ENGINEERING.md ("prefill a single seed
+#         token and time exactly N subsequent forward calls").
+#
+# TOKEN ACCOUNTING
+# ----------------
+#   asm-llm prints "decode : NG tok in T ms" but times NG-1 forward passes
+#   (the first token comes straight out of the seed prefill). Its tok/s is
+#   passes/second, exactly like llama-bench's tg rate, which times NG passes.
+#   The 1-in-NG difference is documented rather than hidden; the harness
+#   recomputes the rate from count/ms and rejects a sample that disagrees.
+#
+# VALIDATION (result-acceptance boundary)
+# ---------------------------------------
+#   Before launching: reject ranges the binaries cannot honour —
+#   NG < 2 (a single generated token performs no timed decode pass), threads
+#   over MAX_THREADS, prompt/generated counts over MAX_PROMPT_TOKENS /
+#   MAX_GEN_TOKENS, and PP/NG beyond CTX_MAX_SEQ. Constants mirror
+#   shared/constants.inc; update them with the binary.
+#   After each run: the reported prefill/generated counts, the thread count
+#   and the tok/s must match the requested workload, otherwise the sample is
+#   rejected (EOS early stop, clamp, or a rate that does not follow from
+#   count and elapsed time). llama-bench JSON is validated the same way; the
+#   markdown fallback can only check the test label, so it is flagged.
 #
 # Token ids fed to --tokens are deterministic pseudo-random values below
-# 149000, inside the Qwen2 vocab; an id past the vocab size still segfaults
-# asm-llm instead of erroring out (bounds check wanted upstream).
+# 149000, inside the Qwen vocab; an id past the vocab size is rejected by the
+# --tokens bounds check (exit 5) instead of faulting.
 # =============================================================================
 set -euo pipefail
 
@@ -40,6 +63,12 @@ OUTDIR=""
 NO_WARMUP=0
 DRY_RUN=0
 
+# ---------- binary-side limits (mirror shared/constants.inc) ----------
+MAX_THREADS=64
+MAX_PROMPT_TOKENS=8192
+MAX_GEN_TOKENS=8192
+CTX_MAX_SEQ=160       # asm-llm CPU path stops generating at this position
+
 usage() {
   cat <<'USAGE'
 bench_compare.sh — llm.asm vs llama.cpp CPU decode benchmark, reproduced.
@@ -55,16 +84,18 @@ Options:
   --asm-model <path>   same as -m
   --gguf <path>        same as -g
   -t "1,4,8,16,24"     comma-separated thread counts (default: 1,2,4,...40 capped at nproc)
-  -r <reps>            repetitions per thread count (default: 3; llama-bench side is done
-                       inside one invocation via its own -r)
-  --no-warmup          skip the untimed warmup run on the asm side (default: warmup run first,
-                       mirrors llama-bench's own internal warmup)
-  -p <tokens>          prompt tokens   (default: 34)
-  -n <tokens>          generated tokens (default: 64)
+  -r <reps>            repetitions per thread count per workload (default: 3; llama-bench
+                       side is done inside one invocation via its own -r)
+  --no-warmup          skip the untimed warmup run on the asm side (default: warmup run
+                       first, mirrors llama-bench's own internal warmup)
+  -p <tokens>          prompt tokens for the pp column (default: 34); the tg column
+                       always decodes from a one-token seed, regardless of -p
+  -n <tokens>          generated tokens (default: 64, minimum 2)
   --ngl <n>            llama-bench -ngl override (default: 0, CPU-only as in the README)
   --out <dir>          results directory (default: results/)
   --quick              1 rep per thread count
-  --dry-run            print every command that would run, then exit
+  --dry-run            print every command that would run, then exit (works with
+                       unbuilt/unresolved binaries: nothing is executed)
   -h | --help          this help
 USAGE
   exit 0
@@ -104,11 +135,24 @@ done
 [ -f "$GGUF" ]      || die "gguf not found: $GGUF"
 case "$PP $NG $REPS $NGL" in *[!0-9\ ]*) die "-p/-n/-r/--ngl must be integers";; esac
 [ "$PP" -ge 1 ] && [ "$NG" -ge 1 ] && [ "$REPS" -ge 1 ] || die "token/reps values must be >= 1"
+
+# ---------- reject unsupported ranges BEFORE launching anything ----------
+# asm-llm needs at least one timed decode forward pass, i.e. two generated
+# tokens: with -n 1 the loop leaves the final token unfed and prints a rate
+# computed over zero passes.
+[ "$NG" -ge 2 ] || die "-n $NG is not a measurable decode workload: asm-llm performs no timed decode forward pass with -n 1 (its printed rate divides tokens over zero passes). Use -n >= 2."
+[ "$NG" -le "$MAX_GEN_TOKENS" ] || die "-n $NG exceeds MAX_GEN_TOKENS=$MAX_GEN_TOKENS (shared/constants.inc); asm-llm would clamp or truncate the request, so the reported rate would describe work that never ran."
+[ "$PP" -le "$MAX_PROMPT_TOKENS" ] || die "-p $PP exceeds MAX_PROMPT_TOKENS=$MAX_PROMPT_TOKENS (shared/constants.inc); asm-llm would reject the prompt."
+[ "$PP" -le "$((CTX_MAX_SEQ - 1))" ] || die "-p $PP exceeds the asm-llm CPU sequence window: CTX_MAX_SEQ=$CTX_MAX_SEQ leaves $((CTX_MAX_SEQ - 1)) positions for the pp workload."
+[ "$NG" -le "$CTX_MAX_SEQ" ] || die "-n $NG exceeds the asm-llm CPU sequence window: CTX_MAX_SEQ=$CTX_MAX_SEQ leaves $CTX_MAX_SEQ positions for the tg workload."
+
 case "${THREADS:-}" in ''|*[!0-9,]*) [ -z "${THREADS:-}" ] || die "-t must be comma-separated integers (got: $THREADS)";; esac
 
 # ---------- preflight ----------
 info "== preflight =="
-if [ ! -r /proc/cpuinfo ]; then info "cpuinfo unreadable; SIMD not verified"; else
+if [ "${BENCH_SKIP_CPU_CHECK:-0}" = "1" ]; then
+  info "cpu feature check skipped (BENCH_SKIP_CPU_CHECK=1)"
+elif [ ! -r /proc/cpuinfo ]; then info "cpuinfo unreadable; SIMD not verified"; else
   FLAGS=$(grep -m1 '^flags' /proc/cpuinfo || true)
   for need in avx2 fma f16c; do
     grep -qw "$need" <<<"$FLAGS" || die "CPU lacks $need — both binaries require AVX2+FMA+F16C (see llm.asm README: Haswell/Excavator or newer)"
@@ -117,41 +161,47 @@ if [ ! -r /proc/cpuinfo ]; then info "cpuinfo unreadable; SIMD not verified"; el
 fi
 
 # ---------- binaries ----------
-find_bin() { # $1=name $2=explicit path override $3..=default search dirs
+# Resolve a binary without ever making an unbuilt tree fatal in --dry-run:
+# dry-run keeps the unresolved/conventional path so the command can be echoed.
+find_bin() { # $1=name $2=explicit path override $3..=default search paths
   local name="$1" override="$2"; shift 2
-  local -a dirs=("$@")
+  local d
   if [ -n "$override" ]; then
     if [ -x "$override" ]; then printf '%s' "$override"; return 0; fi
-    die "$name: not executable: $override"
+    [ "$DRY_RUN" -eq 1 ] && { info "$name: $override is not executable (dry-run: echoed anyway)"; printf '%s' "$override"; return 0; }
+    return 1
   fi
-  local d
-  for d in "${dirs[@]}"; do
+  for d in "$@"; do
     if [ -x "$d" ]; then printf '%s' "$d"; return 0; fi
     if [ -x "$d/$name" ]; then printf '%s' "$d/$name"; return 0; fi
   done
   command -v "$name" 2>/dev/null || true
 }
 
-ASM_EXEC=$(find_bin "asm-llm" "$ASM_BIN" "build/bin/asm-llm" "01-qwen3-inference/build/asm-llm" "build/asm-llm" "llm.asm/build/asm-llm" "../llm.asm/build/asm-llm")
-BENCH_EXEC=$(find_bin "llama-bench" "$LLAMA_BENCH" "llama.cpp/build/bin/llama-bench" "build/bin/llama-bench" "../llama.cpp/build/bin/llama-bench")
+ASM_EXEC=$(find_bin "asm-llm" "$ASM_BIN" "build/bin/asm-llm" "01-qwen3-inference/build/asm-llm" "build/asm-llm" "llm.asm/build/asm-llm" "../llm.asm/build/asm-llm" || true)
+BENCH_EXEC=$(find_bin "llama-bench" "$LLAMA_BENCH" "llama.cpp/build/bin/llama-bench" "build/bin/llama-bench" "../llama.cpp/build/bin/llama-bench" || true)
 
-# --dry-run only prints the commands, so a missing binary is not fatal there:
-# substitute the conventional path and say so, instead of aborting before the echo.
 if [ "$DRY_RUN" -eq 1 ]; then
-  [ -n "$ASM_EXEC" ] || { ASM_EXEC="${ASM_BIN:-build/bin/asm-llm}"; info "asm-llm not found — dry-run will echo $ASM_EXEC"; }
+  [ -n "$ASM_EXEC" ]   || { ASM_EXEC="${ASM_BIN:-build/bin/asm-llm}"; info "asm-llm not found — dry-run will echo $ASM_EXEC"; }
   [ -n "$BENCH_EXEC" ] || { BENCH_EXEC="${LLAMA_BENCH:-llama.cpp/build/bin/llama-bench}"; info "llama-bench not found — dry-run will echo $BENCH_EXEC"; }
+else
+  [ -n "$ASM_EXEC" ] || {
+    if [ -n "$ASM_BIN" ]; then die "asm-llm not executable: $ASM_BIN"
+    else die "asm-llm not found — build it or pass --asm-bin <path>"; fi
+  }
+  [ -x "$ASM_EXEC" ] || die "asm-llm not executable: $ASM_EXEC"
+  [ -n "$BENCH_EXEC" ] || {
+    if [ -n "$LLAMA_BENCH" ]; then die "llama-bench not executable: $LLAMA_BENCH"
+    else die "llama-bench not found — build it (cmake --build ... --target llama-bench) or pass --llama-bench <path>"; fi
+  }
+  [ -x "$BENCH_EXEC" ] || die "llama-bench not executable: $BENCH_EXEC"
 fi
-
-[ -n "$ASM_EXEC" ] || die "asm-llm not found — build it or pass --asm-bin <path>"
-[ -x "$ASM_EXEC" ] || die "asm-llm not executable: $ASM_EXEC"
-[ -n "$BENCH_EXEC" ] || die "llama-bench not found — build it (cmake --build ... --target llama-bench) or pass --llama-bench <path>"
-[ -x "$BENCH_EXEC" ] || die "llama-bench not executable: $BENCH_EXEC"
-info "asm-llm   : $ASM_EXEC"
+info "asm-llm    : $ASM_EXEC"
 info "llama-bench: $BENCH_EXEC"
 
 # ---------- threads ----------
+HW=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
 if [ -z "$THREADS" ]; then
-  HW=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
   list=1
   for t in 2 4 8 16 24 32 40; do
     if [ "$t" -le "$HW" ]; then list="$list,$t"; fi
@@ -162,10 +212,12 @@ IFS=',' read -r -a TLIST <<<"$THREADS"
 for t in "${TLIST[@]}"; do
   [ -n "$t" ] || die "-t has an empty entry: $THREADS"
   [ "$t" -ge 1 ] || die "-t entries must be >= 1"
+  [ "$t" -le "$MAX_THREADS" ] || die "-t $t exceeds MAX_THREADS=$MAX_THREADS (shared/constants.inc); asm-llm clamps the pool, so the printed threads= would not match the request."
+  [ "$t" -le "$HW" ] || info "note: -t $t exceeds hw threads ($HW) — oversubscribed, reported as requested"
 done
 info "threads: ${TLIST[*]}"
 
-# ---------- prompt token ids ----------
+# ---------- token ids ----------
 # exact-comparable prompt: deterministic pseudo-random token ids, no chat template
 # (llama-bench also feeds raw ids). Diversity matters: repetitive ids distort timing.
 TOK_IDS=$(awk -v n="$PP" 'BEGIN{
@@ -174,17 +226,26 @@ TOK_IDS=$(awk -v n="$PP" 'BEGIN{
     printf "%s%s", (i ? "," : ""), id
   }
 }')
-info "prompt: $PP deterministic pseudo-random raw token ids (no template) + $NG generated"
+# decode seeds: single raw id, rotated only if a run ends early (EOS) or clamps
+SEED_IDS=(1000 1001 1002)
+
+# cache needed by each run: seed + NG generated positions (decode), PP (prefill)
+CACHE_DEC=$((NG + 4))    # + headroom: the seed prefill and the -c allocation
+CACHE_PP=$((PP + 4))
+info "workloads: pp=$PP tokens (single prompt, empty cache); tg=$NG tokens from a 1-token seed (llama: from position 0)"
 
 # ---------- output ----------
 if [ "$DRY_RUN" -eq 1 ]; then
   info "== dry-run: commands that would execute =="
+  if command -v python3 >/dev/null 2>&1; then OOPT=json; else OOPT=md; fi
   for t in "${TLIST[@]}"; do
-    if command -v python3 >/dev/null 2>&1; then OOPT=json; else OOPT=md; fi
-    info "\$ $BENCH_EXEC -m \"$GGUF\" -p $PP -n $NG -t $t -r $REPS -ngl $NGL -o $OOPT (md fallback)"
-    for rep in $(seq "$REPS"); do
-      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n $NG -t $t -c $((PP+NG+64))"
-    done
+    info "\$ $BENCH_EXEC -m \"$GGUF\" -p $PP -n $NG -t $t -r $REPS -ngl $NGL -o $OOPT     (pp$PP row + tg$NG row)"
+    if [ "$NO_WARMUP" != "1" ]; then
+      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <1 seed id> -n $NG -t $t -c $CACHE_DEC   (warmup, decode)"
+      info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n 2 -t $t -c $CACHE_PP     (warmup, prefill)"
+    fi
+    info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <$PP raw ids> -n 2 -t $t -c $CACHE_PP     (prefill pp$PP, x$REPS)"
+    info "\$ $ASM_EXEC -m \"$ASM_MODEL\" --tokens <1 seed id> -n $NG -t $t -c $CACHE_DEC   (decode tg$NG, x$REPS)"
   done
   info "dry-run complete (nothing executed)"
   exit 0
@@ -197,7 +258,6 @@ OUT_FILE="$OUTDIR/bench-compare-$NOW.md"
 
 # ---------- machine info ----------
 CPU_MODEL=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs || true)
-HW_TOTAL=$(nproc 2>/dev/null || echo '?')
 KB_MEM=$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
 GB_MEM=$(( KB_MEM / 1024 / 1024 ))
 KERNEL=$(uname -sr)
@@ -206,17 +266,22 @@ KERNEL=$(uname -sr)
   echo "| | |"
   echo "|---|---|"
   echo "| CPU | \`$CPU_MODEL\` |"
-  echo "| threads (hw) | $HW_TOTAL |"
+  echo "| threads (hw) | $HW |"
   echo "| memory | ${GB_MEM} GiB |"
   echo "| kernel | $KERNEL |"
   echo "| models | asm: \`$ASM_MODEL\` — gguf: \`$GGUF\` |"
-  echo "| test | $PP prompt tokens, $NG generated, -ngl $NGL, $REPS reps |"
+  echo "| test | $REPS reps per workload, -ngl $NGL |"
   echo ""
-  echo "| Threads | llama.cpp tg$NG tok/s (avg ± sd) | llm.asm tg$NG tok/s (avg ± sd) | llm.asm vs llama.cpp |"
-  echo "|---|---|---|---|"
+  echo "| workload | both sides measure |"
+  echo "|---|---|"
+  echo "| pp$PP | $PP raw token ids as one prompt, empty KV cache |"
+  echo "| tg$NG | $NG tokens generated from an empty cache (llama-bench tg row, position 0) / from a 1-token seed (asm-llm, position 1) |"
+  echo ""
+  echo "| Threads | llama.cpp pp$PP tok/s (avg ± sd) | llm.asm pp$PP tok/s (avg ± sd) | pp × | llama.cpp tg$NG tok/s (avg ± sd) | llm.asm tg$NG tok/s (avg ± sd) | tg × |"
+  echo "|---|---|---|---|---|---|---|"
 } > "$OUT_FILE"
 
-# ---------- helpers: mean & sd ----------
+# ---------- helpers ----------
 is_num() { awk -v v="$1" 'BEGIN{ exit !(v ~ /^[0-9]+([.][0-9]+)?$/) }'; }
 
 stats() { # stdin = one float per line -> "mean sd" (2 decimals, 1 line); empty -> "n/a"
@@ -232,9 +297,53 @@ stats() { # stdin = one float per line -> "mean sd" (2 decimals, 1 line); empty 
     }'
 }
 
+# parse one asm-llm stats line -> "COUNT MS RATE THREADS" ("-" when absent)
+parse_asm() { # $1=log $2=prefill|decode
+  local n ms r th
+  n=$(sed -nE "s/^\[asm-llm\] ${2}[[:space:]]*:[[:space:]]*([0-9]+) tok in .*/\1/p" "$1" | tail -1)
+  ms=$(sed -nE "s/^\[asm-llm\] ${2}[[:space:]]*:[[:space:]]*[0-9]+ tok in ([0-9.]+) ms \(.*/\1/p" "$1" | tail -1)
+  r=$(sed -nE "s/^\[asm-llm\] ${2}[[:space:]]*:[[:space:]]*[0-9]+ tok in [0-9.]+ ms \(([0-9.]+) tok\/s.*/\1/p" "$1" | tail -1)
+  th=$(sed -nE "s/^\[asm-llm\] ${2}[[:space:]]*:.*threads=([0-9]+).*/\1/p" "$1" | tail -1)
+  printf '%s %s %s %s' "${n:--}" "${ms:--}" "${r:--}" "${th:--}"
+}
+
+# run + validate one asm-llm measurement; echoes the tok/s, or returns
+#   1 = process failed, 2 = wrong token count (EOS/clamp), 3 = wrong thread
+#   count, 4 = reported rate does not follow from count and elapsed time
+asm_sample() { # $1=threads $2=prefill|decode $3=expected count $4=log $5..=argv
+  local t="$1" kind="$2" want="$3" log="$4"; shift 4
+  local rc=0
+  "$@" >"$log" 2>&1 || rc=$?
+  { printf -- '--- t=%s %s rc=%s ---\n' "$t" "$kind" "$rc"; cat "$log"; } >> "$RAW_ASME"
+  [ "$rc" -eq 0 ] || { info "asm-llm exited $rc ($kind, t=$t, $*)"; return 1; }
+  local n ms r th
+  read -r n ms r th <<<"$(parse_asm "$log" "$kind")"
+  if [ "$n" = "-" ] || [ "$ms" = "-" ] || [ "$r" = "-" ]; then
+    info "no '$kind' stats line (t=$t) — sample rejected"; return 1
+  fi
+  if [ "$n" != "$want" ]; then
+    info "$kind reported $n tokens, requested $want (early EOS stop or clamp) — sample rejected"; return 2
+  fi
+  if [ "$th" != "-" ] && [ "$th" != "$t" ]; then
+    info "$kind ran with threads=$th, requested $t — sample rejected"; return 3
+  fi
+  local passes="$want"
+  [ "$kind" = "decode" ] && passes=$((want - 1))   # first token comes from the seed prefill
+  if ! awk -v r="$r" -v p="$passes" -v ms="$ms" 'BEGIN{
+        if (ms + 0 <= 0 || p <= 0) exit 1
+        e = p * 1e3 / (ms + 0)
+        if (e <= 0) exit 1
+        d = (r - e) / e; if (d < 0) d = -d
+        exit !(d <= 0.02)
+      }'; then
+    info "$kind rate $r tok/s does not follow from $passes passes in $ms ms — sample rejected"; return 4
+  fi
+  printf '%s' "$r"
+}
+
 # pull the t/s value for one test label out of a markdown llama-bench table,
 # locating the t/s column by HEADER NAME (llama-bench has added columns over time)
-lb_md_ts() { # $1=md output  $2=test label (tg<N>)  -> "avg[ sd]" or nothing
+lb_md_ts() { # $1=md output  $2=test label (pp<N>/tg<N>)  -> "avg[ sd]" or nothing
   awk -v want="$2" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     /^[[:space:]]*\|/ {
@@ -263,7 +372,6 @@ lb_md_ts() { # $1=md output  $2=test label (tg<N>)  -> "avg[ sd]" or nothing
     }' <<<"$1"
 }
 
-# normalize "avg[ sd]" -> 2 decimals, or "n/a" when unusable / non-positive
 norm_ts() { # $1=raw -> "avg[ sd]" | "n/a"
   awk -v s="$1" 'BEGIN{
     n = split(s, a, /[[:space:]]+/)
@@ -275,111 +383,181 @@ norm_ts() { # $1=raw -> "avg[ sd]" | "n/a"
   }'
 }
 
+# llama-bench JSON -> one line per workload:
+#   "pp <avg> <sd> <n_prompt> <n_threads> <ok|reason>"
+#   "tg <avg> <sd> <n_prompt> <n_threads> <ok|reason>"
+# reason: norow (workload absent), count (row does not describe PP/NG),
+#         threads (llama.cpp ran a different thread count), rate (non-positive)
+lb_json_rows() { # $1=json file $2=PP $3=NG $4=threads
+  python3 - "$2" "$3" "$4" "$1" <<'PY'
+import json, sys
+pp, ng, th = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+try:
+    with open(sys.argv[4]) as fh:
+        rows = json.load(fh)
+except Exception:
+    sys.exit(3)
+if isinstance(rows, dict):
+    rows = [rows]
+def as_int(v, d=-1):
+    try:
+        return int(v)
+    except Exception:
+        return d
+def as_float(v):
+    try:
+        return float(v)
+    except Exception:
+        return 0.0
+def pick(want_p, want_g):
+    hits = [r for r in rows if as_int(r.get("n_prompt")) == want_p and as_int(r.get("n_gen")) == want_g]
+    return hits[-1] if hits else None
+for label, wp, wg in (("pp", pp, 0), ("tg", 0, ng)):
+    r = pick(wp, wg)
+    if r is None:
+        print("%s - - - - norow" % label)
+        continue
+    avg, sd = as_float(r.get("avg_ts")), as_float(r.get("stddev_ts"))
+    np_, ngen, nth = as_int(r.get("n_prompt")), as_int(r.get("n_gen")), as_int(r.get("n_threads"))
+    if np_ != wp or ngen != wg:
+        reason = "count"
+    elif nth != th:
+        reason = "threads"
+    elif avg <= 0:
+        reason = "rate"
+    else:
+        reason = "ok"
+    print("%s %.2f %.2f %d %d %s" % (label, avg, sd, np_, nth, reason))
+PY
+}
+
 # ---------- run ----------
 for t in "${TLIST[@]}"; do
   info "== threads=$t =="
   RAW_ASME="$OUTDIR/asm-llm-p${PP}-n${NG}-t${t}.$NOW.log"
   : > "$RAW_ASME"
 
-  # --- llama.cpp (single invocation; -r reps produce avg ± sd) ---
-  LB_RAW=""
+  # --- llama.cpp: one invocation yields the pp row and the tg row ---
+  LB_PP=""; LB_TG=""; LB_MD_NOTE=""
   HAVE_PY=0
   command -v python3 >/dev/null 2>&1 && HAVE_PY=1
-  if [ "$HAVE_PY" -eq 1 ]; then
-    LB_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o json)
-    info "\$ ${LB_CMD[*]}"
-    if LB_JSON=$("${LB_CMD[@]}" 2>>"$RAW_ASME"); then
-      LB_RAW=$(printf '%s' "$LB_JSON" | python3 -c '
-import json,sys
-try:
-    rows=json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-if isinstance(rows, dict):
-    rows=[rows]
-cand=[r for r in rows if str(r.get("n_gen"))=="'"$NG"'" and str(r.get("n_prompt"))=="0"]
-if cand:
-    r=cand[-1]
-    print(r.get("avg_ts",""), r.get("stddev_ts",""))
-' 2>>"$RAW_ASME" || true)
-    else
-      info "llama-bench json failed for t=$t (see $RAW_ASME); falling back to md"
+  LB_JSON=$(mktemp "$OUTDIR/.lb-XXXXXX")
+  LB_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o json)
+  info "\$ ${LB_CMD[*]}"
+  if [ "$HAVE_PY" -eq 1 ] && "${LB_CMD[@]}" >"$LB_JSON" 2>>"$RAW_ASME"; then
+    while read -r tag avg sd cnt th ok; do
+      [ -n "${tag:-}" ] || continue
+      if [ "$ok" != "ok" ]; then
+        case "$ok" in
+          norow) info "llama-bench json has no $tag row for this workload (t=$t)";;
+          *)     info "llama-bench $tag row rejected for t=$t: $ok (n_prompt=$cnt, n_threads=$th)";;
+        esac
+        continue
+      fi
+      case "$tag" in
+        pp) LB_PP="$avg $sd";;
+        tg) LB_TG="$avg $sd";;
+      esac
+    done <<<"$(lb_json_rows "$LB_JSON" "$PP" "$NG" "$t" 2>>"$RAW_ASME" || true)"
+    if [ -z "$LB_PP" ] || [ -z "$LB_TG" ]; then
+      info "llama-bench json unusable for t=$t; falling back to md"
     fi
-  fi
-  if [ -z "${LB_RAW// /}" ]; then
-    [ "$HAVE_PY" -eq 1 ] && info "no tg$NG row in llama-bench json for t=$t; falling back to md"
-    LB_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o md)
-    info "\$ ${LB_CMD[*]}"
-    if ! LB_MD=$("${LB_CMD[@]}" 2>>"$RAW_ASME"); then
-      info "llama-bench FAILED for t=$t (see $RAW_ASME)"
-      LB_RAW="n/a"
-    else
-      LB_RAW=$(lb_md_ts "$LB_MD" "tg$NG")
-      [ -n "$LB_RAW" ] || { info "could not parse tg$NG tok/s from llama-bench md (saved $RAW_ASME)"; LB_RAW="n/a"; }
-    fi
-  fi
-
-  LB_TG=$(norm_ts "${LB_RAW:-n/a}")
-  if [ "$LB_TG" = "n/a" ]; then
-    LB_VAL="n/a"; LB_SD=""
   else
-    LB_VAL=${LB_TG%% *}
-    LB_SD=""
-    [ "$LB_TG" != "$LB_VAL" ] && LB_SD=${LB_TG#* }
+    info "llama-bench json run failed/unusable for t=$t (see $RAW_ASME); falling back to md"
   fi
+  rm -f "$LB_JSON"
 
-  # --- llm.asm (untimed warmup run, then one captured run per rep) ---
-  AME_TPS=""
-  N_OK=0
-  AM=("$ASM_EXEC" -m "$ASM_MODEL" --tokens "$TOK_IDS" -n "$NG" -t "$t" -c $((PP+NG+64)))
+  # markdown fallback for whichever row is still missing: same test label,
+  # but llama-bench md carries no n_threads column, so flag that gap
+  if [ -z "$LB_PP" ] || [ -z "$LB_TG" ]; then
+    LB_MD=$(mktemp "$OUTDIR/.lbm-XXXXXX")
+    MD_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o md)
+    info "\$ ${MD_CMD[*]}"
+    if "${MD_CMD[@]}" >"$LB_MD" 2>>"$RAW_ASME"; then
+      if [ -z "$LB_PP" ]; then LB_PP=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "pp$PP")"); if [ "$LB_PP" = "n/a" ]; then LB_PP=""; fi; fi
+      if [ -z "$LB_TG" ]; then LB_TG=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "tg$NG")"); if [ "$LB_TG" = "n/a" ]; then LB_TG=""; fi; fi
+      LB_MD_NOTE="llama-bench markdown carries no n_threads column: the t=$t rows are label-matched only"
+      info "$LB_MD_NOTE (saved $RAW_ASME)"
+    else
+      info "llama-bench FAILED for t=$t (see $RAW_ASME)"
+    fi
+    rm -f "$LB_MD"
+  fi
+  [ -n "$LB_PP" ] || { info "no pp$PP baseline for t=$t"; LB_PP="n/a"; }
+  [ -n "$LB_TG" ] || { info "no tg$NG baseline for t=$t"; LB_TG="n/a"; }
+  LB_PP=$(norm_ts "$LB_PP"); LB_TG=$(norm_ts "$LB_TG")
+
+  # --- llm.asm workloads ---
+  # prefill: PP ids in one prompt (empty cache), -n 2 so the run has a decode
+  # tail but the prefill line is what is scored
+  PREFILL_ARGV=("$ASM_EXEC" -m "$ASM_MODEL" --tokens "$TOK_IDS" -n 2 -t "$t" -c "$CACHE_PP")
+  DECODE_ARGV=("$ASM_EXEC" -m "$ASM_MODEL" -n "$NG" -t "$t" -c "$CACHE_DEC")
+  REP_LOG=$(mktemp "$OUTDIR/.asmrep-XXXXXX")
+
   if [ "$NO_WARMUP" != "1" ]; then
-    info "\$ ${AM[*]}  (warmup, not measured)"
-    { printf -- '--- threads=%s warmup (not measured) ---\n' "$t"
-      "${AM[@]}" 2>&1 || true
-    } >> "$RAW_ASME"
+    info "\$ ${DECODE_ARGV[*]} --tokens ${SEED_IDS[0]}   (warmup decode, not measured)"
+    asm_sample "$t" decode "$NG" "$REP_LOG" "${DECODE_ARGV[@]}" --tokens "${SEED_IDS[0]}" >/dev/null || true
+    info "\$ ${PREFILL_ARGV[*]}   (warmup prefill, not measured)"
+    asm_sample "$t" prefill "$PP" "$REP_LOG" "${PREFILL_ARGV[@]}" >/dev/null || true
   fi
+
+  PP_RATES=""; PP_N=0
   for rep in $(seq "$REPS"); do
-    info "\$ ${AM[*]}  (rep $rep/$REPS)"
-    REP_LOG=$(mktemp "$OUTDIR/.asm-rep-XXXXXX")
-    if ! "${AM[@]}" >"$REP_LOG" 2>&1; then
-      info "asm-llm FAILED for t=$t rep $rep (see $RAW_ASME)"
-      { printf -- '--- threads=%s rep=%s FAILED ---\n' "$t" "$rep"; cat "$REP_LOG"; } >> "$RAW_ASME"
-      rm -f "$REP_LOG"
+    info "\$ ${PREFILL_ARGV[*]}   (pp$PP rep $rep/$REPS)"
+    if R=$(asm_sample "$t" prefill "$PP" "$REP_LOG" "${PREFILL_ARGV[@]}"); then
+      PP_RATES+="$R"$'\n'; PP_N=$((PP_N + 1))
+    else
+      info "prefill sample rejected for t=$t rep $rep; stopping reps"
       break
     fi
-    # parse THIS repetition only, so a failed/empty run cannot inherit a prior tok/s
-    TPS=$(sed -nE 's/^\[asm-llm\] decode[[:space:]]*:[[:space:]]*[0-9]+ tok in [0-9.]+ ms \(([0-9.]+) tok\/s.*$/\1/p' "$REP_LOG" | tail -1)
-    { printf -- '--- threads=%s rep=%s ---\n' "$t" "$rep"; cat "$REP_LOG"; } >> "$RAW_ASME"
-    rm -f "$REP_LOG"
-    if [ -z "$TPS" ] || ! is_num "$TPS"; then
-      info "could not parse this repetition's asm decode tok/s (see $RAW_ASME); stopping reps for t=$t"
-      break
-    fi
-    AME_TPS+="$TPS"$'\n'
-    N_OK=$((N_OK+1))
   done
-  ASME_STATS=$(stats <<<"${AME_TPS:-}")
-  ASME_MEAN=${ASME_STATS%% *}
-  ASME_SD=${ASME_STATS##* }
-  PARTIAL=""
-  [ "$N_OK" -lt "$REPS" ] && PARTIAL=" (n=$N_OK/$REPS)"
-  if [ "$ASME_MEAN" = "n/a" ]; then AROW="failed"; else AROW="**${ASME_MEAN} ± ${ASME_SD}**$PARTIAL"; fi
 
-  # --- ratio (single calculation, guarded against a zero/absent baseline) ---
-  RATIO="n/a"
-  if [ "$LB_VAL" != "n/a" ] && [ "$ASME_MEAN" != "n/a" ] \
-     && awk -v a="$ASME_MEAN" -v b="$LB_VAL" 'BEGIN{exit !(a+0>0 && b+0>0)}'; then
-    RATIO=$(awk -v a="$ASME_MEAN" -v b="$LB_VAL" 'BEGIN{printf "%.2f (%+.1f%%)", a/b, (a/b-1)*100}')
-  elif [ "$LB_VAL" = "n/a" ]; then
-    info "ratio n/a for t=$t: llama.cpp baseline unavailable"
-  fi
+  TG_RATES=""; TG_N=0
+  for rep in $(seq "$REPS"); do
+    R=""
+    for seed in "${SEED_IDS[@]}"; do
+      info "\$ ${DECODE_ARGV[*]} --tokens $seed   (tg$NG rep $rep/$REPS)"
+      if R=$(asm_sample "$t" decode "$NG" "$REP_LOG" "${DECODE_ARGV[@]}" --tokens "$seed"); then
+        break
+      else
+        rc=$?
+        R=""
+        # only an early stop (EOS/clamp) is worth a different seed
+        [ "$rc" -eq 2 ] || { info "decode sample rejected (rc=$rc) for t=$t rep $rep; stopping reps"; break 2; }
+        info "retrying decode with the next seed id"
+      fi
+    done
+    [ -n "$R" ] || { info "no usable decode sample for t=$t rep $rep; stopping reps"; break; }
+    TG_RATES+="$R"$'\n'; TG_N=$((TG_N + 1))
+  done
+  rm -f "$REP_LOG"
 
-  LROW="n/a"
-  [ "$LB_VAL" != "n/a" ] && LROW="**$LB_VAL${LB_SD:+ ± $LB_SD}**"
-  echo "| $t | $LROW | $AROW | $RATIO |" >> "$OUT_FILE"
-  ASHOW="n/a"
-  [ "$ASME_MEAN" != "n/a" ] && ASHOW="$ASME_MEAN±$ASME_SD$PARTIAL"
-  info "threads=$t  llama.cpp=$LB_VAL${LB_SD:+±$LB_SD}  llm.asm=$ASHOW  => $RATIO  (raw: $RAW_ASME)"
+  PP_ST=$(stats <<<"${PP_RATES:-}")
+  TG_ST=$(stats <<<"${TG_RATES:-}")
+  PP_MEAN=${PP_ST%% *}; TG_MEAN=${TG_ST%% *}
+
+  fmt_row() { # $1="avg sd"|n/a $2=accepted $3=requested
+    if [ "$1" = "n/a" ]; then printf 'n/a'; return; fi
+    local m=${1%% *} sd=${1##* } part=""
+    [ "$2" -lt "$3" ] && part=" (n=$2/$3)"
+    printf '**%s ± %s**%s' "$m" "$sd" "$part"
+  }
+  ratio_of() { # $1=asm mean $2=llama mean
+    awk -v a="$1" -v b="$2" 'BEGIN{ if (a+0<=0 || b+0<=0) { print "n/a"; exit } printf "%.2f (%+.1f%%)", a/b, (a/b-1)*100 }'
+  }
+  fmt_lb() { # $1="avg sd"|n/a -> "**avg ± sd**"
+    if [ "$1" = "n/a" ]; then printf 'n/a'; return; fi
+    local m=${1%% *} sd=${1##* }
+    if [ "$m" = "$sd" ]; then printf '**%s**' "$m"; else printf '**%s ± %s**' "$m" "$sd"; fi
+  }
+  LB_PP_VAL=${LB_PP%% *}; LB_TG_VAL=${LB_TG%% *}
+  LB_PP_ROW=$(fmt_lb "$LB_PP"); LB_TG_ROW=$(fmt_lb "$LB_TG")
+  PP_RATIO=$(ratio_of "$PP_MEAN" "$LB_PP_VAL")
+  TG_RATIO=$(ratio_of "$TG_MEAN" "$LB_TG_VAL")
+
+  echo "| $t | $LB_PP_ROW | $(fmt_row "$PP_ST" "$PP_N" "$REPS") | $PP_RATIO | $LB_TG_ROW | $(fmt_row "$TG_ST" "$TG_N" "$REPS") | $TG_RATIO |" >> "$OUT_FILE"
+  info "threads=$t  pp: llama=$LB_PP asm=${PP_MEAN}±$PP_ST (n=$PP_N/$REPS) => $PP_RATIO  |  tg: llama=$LB_TG asm=${TG_MEAN}±$TG_ST (n=$TG_N/$REPS) => $TG_RATIO  (raw: $RAW_ASME)"
+  if [ -n "$LB_MD_NOTE" ]; then echo "<!-- t=$t: $LB_MD_NOTE -->" >> "$OUT_FILE"; fi
 done
 
 info ""

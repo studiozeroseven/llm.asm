@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Stub asm-llm used by scripts/tests/bench_compare_test.sh.
+# Emits the same two stats lines as 01-qwen3-inference/main.asm (to stderr),
+# honouring -n / --tokens / -t, so the harness's counting and validation can
+# be exercised without a model, a build, or a machine with AVX2.
+#
+# Behaviour switches (env):
+#   STUB_ASM_TG_COUNT   decode token count to report (simulates EOS early stop)
+#   STUB_ASM_PP_COUNT   prefill token count to report (simulates clamping)
+#   STUB_ASM_THREADS    thread count to report (simulates a different pool)
+#   STUB_ASM_RATE_SCALE multiply both rates (simulates an inconsistent rate)
+#   STUB_ASM_FAIL       non-zero exit, like a crash/failed load
+#   STUB_ASM_NO_STATS   print tokens only, no stats lines
+set -u
+
+n=1; thr=1; tokens=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n)       n="${2:-1}"; shift 2 2>/dev/null || shift;;
+    -t)       thr="${2:-1}"; shift 2 2>/dev/null || shift;;
+    --tokens) tokens="${2:-}"; shift 2 2>/dev/null || shift;;
+    -m|-c)    shift 2 2>/dev/null || shift;;
+    *)        shift;;
+  esac
+done
+
+if [ -n "${STUB_ASM_FAIL:-}" ]; then
+  echo "stub-asm-llm: model load failed" >&2
+  exit 1
+fi
+
+pp=0
+if [ -n "$tokens" ]; then
+  pp=$(awk -F, 'NF>0{print NF}' <<<"$tokens")
+fi
+
+scale="${STUB_ASM_RATE_SCALE:-1}"
+pp_count="${STUB_ASM_PP_COUNT:-$pp}"
+tg_count="${STUB_ASM_TG_COUNT:-$n}"
+threads="${STUB_ASM_THREADS:-$thr}"
+pp_ms=12.50
+tg_ms=40.00
+# same arithmetic as the real binary: prefill rate over prompt tokens,
+# decode rate over (n_gen - 1) timed forward passes
+pp_rate=$(awk -v c="$pp_count" -v ms="$pp_ms" -v s="$scale" 'BEGIN{printf "%.2f", (c/ms)*1e3*s}')
+tg_passes=$((tg_count - 1))
+[ "$tg_passes" -lt 0 ] && tg_passes=0
+tg_rate=$(awk -v c="$tg_passes" -v ms="$tg_ms" -v s="$scale" 'BEGIN{printf "%.2f", (c/ms)*1e3*s}')
+
+# token stream on stdout, like the real binary
+printf 'stub tokens:'
+i=0; while [ "$i" -lt "$tg_count" ]; do printf ' %s' $((1000 + i % 97)); i=$((i + 1)); done
+printf '\n'
+
+[ -n "${STUB_ASM_NO_STATS:-}" ] && exit 0
+
+{
+  printf '[asm-llm] prefill: %s tok in %s ms (%s tok/s)\n' "$pp_count" "$pp_ms" "$pp_rate"
+  printf '[asm-llm] decode : %s tok in %s ms (%s tok/s, threads=%s)\n' "$tg_count" "$tg_ms" "$tg_rate" "$threads"
+} >&2
+
+exit 0

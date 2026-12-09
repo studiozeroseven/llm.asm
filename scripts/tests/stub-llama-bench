@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Stub llama-bench used by scripts/tests/bench_compare_test.sh.
+# Emits the -o json rows (or the -o md table) that a real llama-bench run with
+# -p PP -n NG produces, with n_prompt/n_gen/n_threads filled in so the
+# harness's row validation can be exercised without llama.cpp.
+#
+# Behaviour switches (env):
+#   STUB_LB_PP          pp tok/s to report            (default 1200.00)
+#   STUB_LB_TG          tg tok/s to report            (default 85.00)
+#   STUB_LB_THREADS     n_threads to report           (simulates a clamp)
+#   STUB_LB_NO_TG       omit the tg row               (workload never ran)
+#   STUB_LB_JSON_BROKEN print non-JSON with -o json   (forces the md fallback)
+#   STUB_LB_MD_MISSING  md table without a t/s column (parse failure path)
+#   STUB_LB_FAIL        non-zero exit
+set -u
+
+p=512; n=128; thr=4; out=json
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p)    p="${2:-512}"; shift 2 2>/dev/null || shift;;
+    -n)    n="${2:-128}"; shift 2 2>/dev/null || shift;;
+    -t)    thr="${2:-4}"; shift 2 2>/dev/null || shift;;
+    -o)    out="${2:-json}"; shift 2 2>/dev/null || shift;;
+    -m|-r|-ngl) shift 2 2>/dev/null || shift;;
+    *)     shift;;
+  esac
+done
+
+if [ -n "${STUB_LB_FAIL:-}" ]; then
+  echo "stub-llama-bench: failed to load model" >&2
+  exit 1
+fi
+
+pp_ts="${STUB_LB_PP:-1200.00}"
+tg_ts="${STUB_LB_TG:-85.00}"
+nthreads="${STUB_LB_THREADS:-$thr}"
+
+if [ "$out" = "json" ]; then
+  if [ -n "${STUB_LB_JSON_BROKEN:-}" ]; then
+    echo "this is not json"
+    exit 0
+  fi
+  printf '[\n'
+  printf '  {"n_prompt": %s, "n_gen": 0, "n_threads": %s, "avg_ts": %s, "stddev_ts": 1.00},\n' "$p" "$nthreads" "$pp_ts"
+  if [ -n "${STUB_LB_NO_TG:-}" ]; then
+    printf '  {"n_prompt": %s, "n_gen": 0, "n_threads": %s, "avg_ts": 0.00, "stddev_ts": 0.00}\n' "$p" "$nthreads"
+  else
+    printf '  {"n_prompt": 0, "n_gen": %s, "n_threads": %s, "avg_ts": %s, "stddev_ts": 0.50}\n' "$n" "$nthreads" "$tg_ts"
+  fi
+  printf ']\n'
+  exit 0
+fi
+
+if [ -n "${STUB_LB_MD_MISSING:-}" ]; then
+  cat <<'MD'
+| model | size | params | backend | ngl | test | rate |
+|---|---|---|---|---|---|---|
+| qwen3 | 1 GiB | 0.6B | CPU | 0 | pp34 | 1200.00 ± 1.00 |
+| qwen3 | 1 GiB | 0.6B | CPU | 0 | tg64 | 85.00 ± 0.50 |
+MD
+  exit 0
+fi
+
+cat <<MD
+| model | size | params | backend | ngl | test | t/s |
+|---|---|---|---|---|---|---|
+| qwen3 | 1 GiB | 0.6B | CPU | 0 | pp$p | $pp_ts ± 1.00 |
+| qwen3 | 1 GiB | 0.6B | CPU | 0 | tg$n | $tg_ts ± 0.50 |
+MD
+exit 0

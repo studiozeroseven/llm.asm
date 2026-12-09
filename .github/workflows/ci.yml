@@ -91,6 +91,8 @@ jobs:
           grub-file --is-x86-multiboot build/asm-llm-os.elf
           grub-file --is-x86-multiboot 06-zero-app-os/build/zero-app-os.elf
           echo "multiboot headers OK"
+      - name: Bench comparison harness (stub binaries, no model needed)
+        run: bash scripts/tests/bench_compare_test.sh
 
   # Boot the bare-metal OS in QEMU with KVM and check the serial output.
   # Default: Qwen3-0.6B. Qwen3-1.7B is added only for a manual workflow_dispatch run.
