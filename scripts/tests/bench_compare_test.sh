@@ -46,8 +46,12 @@ run_case() {
   [ "$VERBOSE" -eq 1 ] && printf '\n--- %s (rc=%s) ---\n%s\n' "$name" "$rc" "$out"
   if [ "$want" = "1" ] && [ "$rc" -ne 1 ]; then bad "$name" "expected exit 1, got $rc"; return; fi
   if [ "$want" = "0" ] && [ "$rc" -ne 0 ]; then bad "$name" "expected exit 0, got $rc"; return; fi
-  if [ "$needle" != "-" ] && ! grep -qF -- "$needle" <<<"$out"; then
-    bad "$name" "missing expected text: $needle"; return
+  if [ "$needle" != "-" ]; then
+    case "$needle" in
+      !*) local nope="${needle#!}"
+          if grep -qF -- "$nope" <<<"$out"; then bad "$name" "unexpected text: $nope"; return; fi;;
+      *)  if ! grep -qF -- "$needle" <<<"$out"; then bad "$name" "missing expected text: $needle"; return; fi;;
+    esac
   fi
   ok "$name"
 }
@@ -55,10 +59,13 @@ run_case() {
 BASE=(-m "$TMP/model.asmbin" -g "$TMP/model.gguf" --asm-bin "$ASM_STUB" --llama-bench "$LB_STUB" --out "$TMP/res")
 
 echo "== range / argument validation (must reject before running) =="
-run_case "rejects -n 1 (no timed decode pass)" 1 "no timed decode forward pass" -- "${BASE[@]}" -n 1
-run_case "rejects -n above CTX_MAX_SEQ"        1 "CTX_MAX_SEQ"                  -- "${BASE[@]}" -n 200
-run_case "rejects -p above CTX_MAX_SEQ"        1 "CTX_MAX_SEQ"                  -- "${BASE[@]}" -p 200
 run_case "rejects -n above MAX_GEN_TOKENS"     1 "MAX_GEN_TOKENS"               -- "${BASE[@]}" -n 9000
+run_case "rejects -p above MAX_PROMPT_TOKENS"  1 "MAX_PROMPT_TOKENS"            -- "${BASE[@]}" -p 9000
+# no hardcoded sequence cap: CTX_MAX_SEQ is a struct offset holding the model's
+# own limit, so a 200-token workload must be attempted (the binary, not the
+# harness, decides whether the model can hold it)
+run_case "allows -p 200 (model decides the window)" 0 "!sample rejected" -- "${BASE[@]}" -p 200 -t 2 -r 1 --no-warmup
+run_case "allows -n 1 (one timed decode pass)"      0 "!sample rejected" -- "${BASE[@]}" -n 1 -t 2 -r 1 --no-warmup
 run_case "rejects -t above MAX_THREADS"        1 "MAX_THREADS"                  -- "${BASE[@]}" -t 128
 run_case "rejects a missing model"             1 "asmbin model not found"       -- -m "$TMP/nope" -g "$TMP/model.gguf" --asm-bin "$ASM_STUB" --llama-bench "$LB_STUB"
 run_case "rejects a non-executable asm-llm"    1 "not executable"               -- -m "$TMP/model.asmbin" -g "$TMP/model.gguf" --asm-bin "$TMP/nope" --llama-bench "$LB_STUB"
@@ -91,17 +98,34 @@ T2=$(ls -1t "$RES2"/bench-compare-*.md 2>/dev/null | head -1)
 if grep -q 'retrying decode with the next seed id' <<<"$(env STUB_ASM_TG_COUNT=40 "$BENCH" "${BASE[@]}" -t 4 -r 1 --no-warmup 2>&1)"; then ok "retries an early (EOS-like) stop with another seed"; else bad "retries an early (EOS-like) stop with another seed"; fi
 run_case "rejects a decode run that stopped early"  0 "requested 64 (early EOS stop" -- STUB_ASM_TG_COUNT=40 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "rejects a wrong thread count"             0 "requested 4 — sample rejected" -- STUB_ASM_THREADS=3 "${BASE[@]}" -t 4 -r 1 --no-warmup
-run_case "rejects a rate that contradicts count/ms" 0 "does not follow from"       -- STUB_ASM_RATE_SCALE=1.5 "${BASE[@]}" -t 4 -r 1 --no-warmup
+run_case "rejects a rate that contradicts count/ms" 0 "outside the interval implied by" -- STUB_ASM_RATE_SCALE=1.5 "${BASE[@]}" -t 4 -r 1 --no-warmup
+# a short measurement where ms and tok/s are rounded independently must pass
+run_case "accepts a rounded short measurement"      0 "!sample rejected" -- STUB_ASM_TG_COUNT=2 STUB_ASM_TG_MS=0.12 STUB_ASM_TG_RATE=8064.52 "${BASE[@]}" -n 2 -t 4 -r 1 --no-warmup
 run_case "rejects a crashed asm run"                0 "asm-llm exited 1"           -- STUB_ASM_FAIL=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "rejects a run with no stats line"         0 "no 'decode' stats line"     -- STUB_ASM_NO_STATS=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "rejects a wrong prefill count"            0 "prefill reported"           -- STUB_ASM_PP_COUNT=33 "${BASE[@]}" -t 4 -r 1 --no-warmup
 
 echo "== llama-bench validation and fallback =="
-run_case "rejects a llama row with wrong threads" 0 "llama-bench tg row rejected" -- STUB_LB_THREADS=99 "${BASE[@]}" -t 4 -r 1 --no-warmup
-run_case "falls back to md when json is unusable" 0 "falling back to md"          -- STUB_LB_JSON_BROKEN=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
+run_case "rejects a llama row with wrong threads" 0 "REJECTED for t=4: threads" -- STUB_LB_THREADS=99 "${BASE[@]}" -t 4 -r 1 --no-warmup
+run_case "falls back to md when json is unusable" 0 "falling back to markdown"   -- STUB_LB_JSON_BROKEN=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "falls back to md when the tg row is absent" 0 "no tg row for this workload"             -- STUB_LB_NO_TG=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "reports n/a when md has no t/s column"  0 "no tg64 baseline"            -- STUB_LB_NO_TG=1 STUB_LB_MD_MISSING=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "reports n/a when llama-bench fails"     0 "llama-bench FAILED"         -- STUB_LB_FAIL=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
+
+echo "== rejected baselines are never restored from markdown =="
+RES4="$TMP/res4"
+STUB_LB_THREADS=99 "$BENCH" -m "$TMP/model.asmbin" -g "$TMP/model.gguf" --asm-bin "$ASM_STUB" --llama-bench "$LB_STUB" --out "$RES4" -t 4 -r 1 --no-warmup >/dev/null 2>&1
+T4=$(ls -1t "$RES4"/bench-compare-*.md 2>/dev/null | head -1)
+if [ -n "$T4" ] && ! grep -qE '1200\.00|85\.00' "$T4"; then
+  ok "json-rejected baselines are not resurrected by label matching"
+else
+  bad "json-rejected baselines are not resurrected by label matching" "$(tail -1 "$T4" 2>/dev/null)"
+fi
+if [ -n "$T4" ] && awk -F'|' '/^\| 4 \|/ { ok = ($3 ~ /n\/a/) && ($5 ~ /n\/a/) && ($6 ~ /n\/a/) && ($8 ~ /n\/a/) } END{ exit !ok }' "$T4"; then
+  ok "baseline and ratio cells stay n/a in the table"
+else
+  bad "baseline and ratio cells stay n/a in the table" "$(grep '^| 4 |' "$T4" 2>/dev/null)"
+fi
 
 echo
 printf 'passed %d, failed %d\n' "$PASS" "$FAIL"

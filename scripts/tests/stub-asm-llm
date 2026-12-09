@@ -9,6 +9,10 @@
 #   STUB_ASM_PP_COUNT   prefill token count to report (simulates clamping)
 #   STUB_ASM_THREADS    thread count to report (simulates a different pool)
 #   STUB_ASM_RATE_SCALE multiply both rates (simulates an inconsistent rate)
+#   STUB_ASM_PP_MS / STUB_ASM_TG_MS   elapsed ms to print (default 12.50 / 40.00)
+#   STUB_ASM_PP_RATE / STUB_ASM_TG_RATE  printed tok/s, overriding the computed
+#                                       value (simulates independently rounded
+#                                       ms and tok/s from a ns timer)
 #   STUB_ASM_FAIL       non-zero exit, like a crash/failed load
 #   STUB_ASM_NO_STATS   print tokens only, no stats lines
 set -u
@@ -38,14 +42,17 @@ scale="${STUB_ASM_RATE_SCALE:-1}"
 pp_count="${STUB_ASM_PP_COUNT:-$pp}"
 tg_count="${STUB_ASM_TG_COUNT:-$n}"
 threads="${STUB_ASM_THREADS:-$thr}"
-pp_ms=12.50
-tg_ms=40.00
+pp_ms="${STUB_ASM_PP_MS:-12.50}"
+tg_ms="${STUB_ASM_TG_MS:-40.00}"
 # same arithmetic as the real binary: prefill rate over prompt tokens,
 # decode rate over (n_gen - 1) timed forward passes
 pp_rate=$(awk -v c="$pp_count" -v ms="$pp_ms" -v s="$scale" 'BEGIN{printf "%.2f", (c/ms)*1e3*s}')
+# main.asm: passes = max(n_gen - 1, 1) — a 1-token request still times one pass
 tg_passes=$((tg_count - 1))
-[ "$tg_passes" -lt 0 ] && tg_passes=0
+[ "$tg_passes" -lt 1 ] && tg_passes=1
 tg_rate=$(awk -v c="$tg_passes" -v ms="$tg_ms" -v s="$scale" 'BEGIN{printf "%.2f", (c/ms)*1e3*s}')
+[ -n "${STUB_ASM_PP_RATE:-}" ] && pp_rate="$STUB_ASM_PP_RATE"
+[ -n "${STUB_ASM_TG_RATE:-}" ] && tg_rate="$STUB_ASM_TG_RATE"
 
 # token stream on stdout, like the real binary
 printf 'stub tokens:'

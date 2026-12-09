@@ -24,24 +24,35 @@
 #
 # TOKEN ACCOUNTING
 # ----------------
-#   asm-llm prints "decode : NG tok in T ms" but times NG-1 forward passes
-#   (the first token comes straight out of the seed prefill). Its tok/s is
+#   asm-llm prints "decode : NG tok in T ms" but times max(NG-1, 1) forward
+#   passes (the first token comes straight out of the seed prefill). Its tok/s is
 #   passes/second, exactly like llama-bench's tg rate, which times NG passes.
 #   The 1-in-NG difference is documented rather than hidden; the harness
 #   recomputes the rate from count/ms and rejects a sample that disagrees.
 #
 # VALIDATION (result-acceptance boundary)
 # ---------------------------------------
-#   Before launching: reject ranges the binaries cannot honour —
-#   NG < 2 (a single generated token performs no timed decode pass), threads
-#   over MAX_THREADS, prompt/generated counts over MAX_PROMPT_TOKENS /
-#   MAX_GEN_TOKENS, and PP/NG beyond CTX_MAX_SEQ. Constants mirror
-#   shared/constants.inc; update them with the binary.
+#   Before launching: reject ranges the binaries cannot honour — threads over
+#   MAX_THREADS and prompt/generated counts over MAX_PROMPT_TOKENS /
+#   MAX_GEN_TOKENS (buffer sizes in shared/constants.inc, which the harness
+#   mirrors). The sequence window is deliberately NOT hardcoded here:
+#   CTX_MAX_SEQ is a struct offset holding the loaded model's own limit, so a
+#   fixed cap would reject workloads a larger-context model can run.
 #   After each run: the reported prefill/generated counts, the thread count
 #   and the tok/s must match the requested workload, otherwise the sample is
-#   rejected (EOS early stop, clamp, or a rate that does not follow from
-#   count and elapsed time). llama-bench JSON is validated the same way; the
-#   markdown fallback can only check the test label, so it is flagged.
+#   rejected (EOS early stop, a clamp, or a rate that does not follow from
+#   count and elapsed time). If the model's context is too small for a
+#   workload the binary stops early and the count check catches it.
+#   tok/s is compared against the interval implied by the PRINTED ms: both
+#   values are rounded to 2 decimals independently (main.asm times in ns,
+#   shared/syscalls.asm:write_f64_2dp rounds each), so a short measurement can
+#   disagree with passes/ms by more than a fixed percentage while still being
+#   correct. A sample is rejected only when the printed rate falls outside the
+#   rounding interval of the printed elapsed time.
+#   llama-bench JSON rows are validated on n_prompt/n_gen/n_threads/avg_ts.
+#   The markdown fallback has no thread column, so it is used only when a row
+#   is MISSING; a row that was present and rejected is never replaced from
+#   markdown (that would restore a workload already shown to be wrong).
 #
 # Token ids fed to --tokens are deterministic pseudo-random values below
 # 149000, inside the Qwen vocab; an id past the vocab size is rejected by the
@@ -65,9 +76,8 @@ DRY_RUN=0
 
 # ---------- binary-side limits (mirror shared/constants.inc) ----------
 MAX_THREADS=64
-MAX_PROMPT_TOKENS=8192
+MAX_PROMPT_TOKENS=8192    # CTX_BUF_PROMPT / CTX_BUF_GEN element capacity
 MAX_GEN_TOKENS=8192
-CTX_MAX_SEQ=160       # asm-llm CPU path stops generating at this position
 
 usage() {
   cat <<'USAGE'
@@ -90,7 +100,7 @@ Options:
                        first, mirrors llama-bench's own internal warmup)
   -p <tokens>          prompt tokens for the pp column (default: 34); the tg column
                        always decodes from a one-token seed, regardless of -p
-  -n <tokens>          generated tokens (default: 64, minimum 2)
+  -n <tokens>          generated tokens (default: 64, minimum 1)
   --ngl <n>            llama-bench -ngl override (default: 0, CPU-only as in the README)
   --out <dir>          results directory (default: results/)
   --quick              1 rep per thread count
@@ -137,14 +147,11 @@ case "$PP $NG $REPS $NGL" in *[!0-9\ ]*) die "-p/-n/-r/--ngl must be integers";;
 [ "$PP" -ge 1 ] && [ "$NG" -ge 1 ] && [ "$REPS" -ge 1 ] || die "token/reps values must be >= 1"
 
 # ---------- reject unsupported ranges BEFORE launching anything ----------
-# asm-llm needs at least one timed decode forward pass, i.e. two generated
-# tokens: with -n 1 the loop leaves the final token unfed and prints a rate
-# computed over zero passes.
-[ "$NG" -ge 2 ] || die "-n $NG is not a measurable decode workload: asm-llm performs no timed decode forward pass with -n 1 (its printed rate divides tokens over zero passes). Use -n >= 2."
+# Only the buffer sizes are hard limits. The sequence window belongs to the
+# model (CTX_MAX_SEQ is a struct field filled by model_init), so an oversized
+# workload is caught by the count check below instead of a hardcoded cap.
 [ "$NG" -le "$MAX_GEN_TOKENS" ] || die "-n $NG exceeds MAX_GEN_TOKENS=$MAX_GEN_TOKENS (shared/constants.inc); asm-llm would clamp or truncate the request, so the reported rate would describe work that never ran."
 [ "$PP" -le "$MAX_PROMPT_TOKENS" ] || die "-p $PP exceeds MAX_PROMPT_TOKENS=$MAX_PROMPT_TOKENS (shared/constants.inc); asm-llm would reject the prompt."
-[ "$PP" -le "$((CTX_MAX_SEQ - 1))" ] || die "-p $PP exceeds the asm-llm CPU sequence window: CTX_MAX_SEQ=$CTX_MAX_SEQ leaves $((CTX_MAX_SEQ - 1)) positions for the pp workload."
-[ "$NG" -le "$CTX_MAX_SEQ" ] || die "-n $NG exceeds the asm-llm CPU sequence window: CTX_MAX_SEQ=$CTX_MAX_SEQ leaves $CTX_MAX_SEQ positions for the tg workload."
 
 case "${THREADS:-}" in ''|*[!0-9,]*) [ -z "${THREADS:-}" ] || die "-t must be comma-separated integers (got: $THREADS)";; esac
 
@@ -327,16 +334,25 @@ asm_sample() { # $1=threads $2=prefill|decode $3=expected count $4=log $5..=argv
   if [ "$th" != "-" ] && [ "$th" != "$t" ]; then
     info "$kind ran with threads=$th, requested $t — sample rejected"; return 3
   fi
+  # main.asm counts decode passes as max(tokens-1, 1): the first token comes
+  # out of the seed prefill, and a single-token request still times one pass.
   local passes="$want"
-  [ "$kind" = "decode" ] && passes=$((want - 1))   # first token comes from the seed prefill
+  if [ "$kind" = "decode" ]; then
+    passes=$((want - 1))
+    [ "$passes" -lt 1 ] && passes=1
+  fi
+  # ms and tok/s are both printed rounded to 2 decimals, independently, from
+  # different quantities (ms from ns/1e6, rate from ns directly). Compare the
+  # printed rate against the interval the printed ms could represent, widened
+  # by the rate's own rounding, instead of applying a fixed relative tolerance.
   if ! awk -v r="$r" -v p="$passes" -v ms="$ms" 'BEGIN{
-        if (ms + 0 <= 0 || p <= 0) exit 1
-        e = p * 1e3 / (ms + 0)
-        if (e <= 0) exit 1
-        d = (r - e) / e; if (d < 0) d = -d
-        exit !(d <= 0.02)
+        if (p <= 0) exit 1
+        lo = (ms + 0.005 > 0) ? p * 1e3 / (ms + 0.005) : 0
+        hi = (ms - 0.005 > 0) ? p * 1e3 / (ms - 0.005) : 1e18
+        rl = r - 0.005; rh = r + 0.005
+        exit !(rh >= lo && rl <= hi)
       }'; then
-    info "$kind rate $r tok/s does not follow from $passes passes in $ms ms — sample rejected"; return 4
+    info "$kind rate $r tok/s is outside the interval implied by $passes passes in $ms ms (rounded to 2dp) — sample rejected"; return 4
   fi
   printf '%s' "$r"
 }
@@ -438,7 +454,11 @@ for t in "${TLIST[@]}"; do
   : > "$RAW_ASME"
 
   # --- llama.cpp: one invocation yields the pp row and the tg row ---
-  LB_PP=""; LB_TG=""; LB_MD_NOTE=""
+  # LB_*_STATE records why a row is absent:
+  #   ""        never seen (row missing -> markdown fallback allowed)
+  #   rejected  present but failed validation (no fallback: the workload is
+  #             known to be wrong, and md carries even less metadata)
+  LB_PP=""; LB_TG=""; LB_PP_STATE=""; LB_TG_STATE=""; LB_MD_NOTE=""
   HAVE_PY=0
   command -v python3 >/dev/null 2>&1 && HAVE_PY=1
   LB_JSON=$(mktemp "$OUTDIR/.lb-XXXXXX")
@@ -448,10 +468,12 @@ for t in "${TLIST[@]}"; do
     while read -r tag avg sd cnt th ok; do
       [ -n "${tag:-}" ] || continue
       if [ "$ok" != "ok" ]; then
-        case "$ok" in
-          norow) info "llama-bench json has no $tag row for this workload (t=$t)";;
-          *)     info "llama-bench $tag row rejected for t=$t: $ok (n_prompt=$cnt, n_threads=$th)";;
-        esac
+        if [ "$ok" = "norow" ]; then
+          info "llama-bench json has no $tag row for this workload (t=$t)"
+        else
+          info "llama-bench $tag row REJECTED for t=$t: $ok (n_prompt=$cnt, n_threads=$th)"
+          if [ "$tag" = "pp" ]; then LB_PP_STATE="rejected"; else LB_TG_STATE="rejected"; fi
+        fi
         continue
       fi
       case "$tag" in
@@ -460,31 +482,50 @@ for t in "${TLIST[@]}"; do
       esac
     done <<<"$(lb_json_rows "$LB_JSON" "$PP" "$NG" "$t" 2>>"$RAW_ASME" || true)"
     if [ -z "$LB_PP" ] || [ -z "$LB_TG" ]; then
-      info "llama-bench json unusable for t=$t; falling back to md"
+      info "llama-bench json gave no usable row for t=$t"
     fi
   else
-    info "llama-bench json run failed/unusable for t=$t (see $RAW_ASME); falling back to md"
+    info "llama-bench json run failed/unusable for t=$t (see $RAW_ASME)"
   fi
   rm -f "$LB_JSON"
 
-  # markdown fallback for whichever row is still missing: same test label,
-  # but llama-bench md carries no n_threads column, so flag that gap
-  if [ -z "$LB_PP" ] || [ -z "$LB_TG" ]; then
+  # markdown fallback, only for a row that is MISSING (never for a rejected one)
+  NEED_MD=0
+  if [ -z "$LB_PP" ] && [ "$LB_PP_STATE" != "rejected" ]; then NEED_MD=1; fi
+  if [ -z "$LB_TG" ] && [ "$LB_TG_STATE" != "rejected" ]; then NEED_MD=1; fi
+  if [ "$NEED_MD" -eq 1 ]; then
+    info "falling back to markdown for the missing row(s) at t=$t"
     LB_MD=$(mktemp "$OUTDIR/.lbm-XXXXXX")
     MD_CMD=("$BENCH_EXEC" -m "$GGUF" -p "$PP" -n "$NG" -t "$t" -r "$REPS" -ngl "$NGL" -o md)
     info "\$ ${MD_CMD[*]}"
     if "${MD_CMD[@]}" >"$LB_MD" 2>>"$RAW_ASME"; then
-      if [ -z "$LB_PP" ]; then LB_PP=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "pp$PP")"); if [ "$LB_PP" = "n/a" ]; then LB_PP=""; fi; fi
-      if [ -z "$LB_TG" ]; then LB_TG=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "tg$NG")"); if [ "$LB_TG" = "n/a" ]; then LB_TG=""; fi; fi
-      LB_MD_NOTE="llama-bench markdown carries no n_threads column: the t=$t rows are label-matched only"
-      info "$LB_MD_NOTE (saved $RAW_ASME)"
+      if [ -z "$LB_PP" ] && [ "$LB_PP_STATE" != "rejected" ]; then
+        LB_PP=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "pp$PP")")
+        if [ "$LB_PP" = "n/a" ]; then LB_PP=""; info "md has no pp$PP row for t=$t"; fi
+      fi
+      if [ -z "$LB_TG" ] && [ "$LB_TG_STATE" != "rejected" ]; then
+        LB_TG=$(norm_ts "$(lb_md_ts "$(cat "$LB_MD")" "tg$NG")")
+        if [ "$LB_TG" = "n/a" ]; then LB_TG=""; info "md has no tg$NG row for t=$t"; fi
+      fi
+      if [ -n "$LB_PP" ] || [ -n "$LB_TG" ]; then
+        LB_MD_NOTE="llama-bench markdown carries no n_threads column: the t=$t rows are label-matched only"
+        info "$LB_MD_NOTE (saved $RAW_ASME)"
+      fi
     else
       info "llama-bench FAILED for t=$t (see $RAW_ASME)"
     fi
     rm -f "$LB_MD"
   fi
-  [ -n "$LB_PP" ] || { info "no pp$PP baseline for t=$t"; LB_PP="n/a"; }
-  [ -n "$LB_TG" ] || { info "no tg$NG baseline for t=$t"; LB_TG="n/a"; }
+  if [ -z "$LB_PP" ]; then
+    if [ "$LB_PP_STATE" = "rejected" ]; then info "pp$PP baseline REJECTED by validation for t=$t — cell stays n/a"
+    else info "no pp$PP baseline for t=$t"; fi
+    LB_PP="n/a"
+  fi
+  if [ -z "$LB_TG" ]; then
+    if [ "$LB_TG_STATE" = "rejected" ]; then info "tg$NG baseline REJECTED by validation for t=$t — cell stays n/a"
+    else info "no tg$NG baseline for t=$t"; fi
+    LB_TG="n/a"
+  fi
   LB_PP=$(norm_ts "$LB_PP"); LB_TG=$(norm_ts "$LB_TG")
 
   # --- llm.asm workloads ---
