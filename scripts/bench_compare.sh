@@ -24,8 +24,8 @@
 #
 # TOKEN ACCOUNTING
 # ----------------
-#   asm-llm prints "decode : NG tok in T ms" but times max(NG-1, 1) forward
-#   passes (the first token comes straight out of the seed prefill). Its tok/s is
+#   asm-llm prints "decode : NG tok in T ms" but times NG-1 forward passes
+#   (the first token comes straight out of the seed prefill). Its tok/s is
 #   passes/second, exactly like llama-bench's tg rate, which times NG passes.
 #   The 1-in-NG difference is documented rather than hidden; the harness
 #   recomputes the rate from count/ms and rejects a sample that disagrees.
@@ -100,7 +100,7 @@ Options:
                        first, mirrors llama-bench's own internal warmup)
   -p <tokens>          prompt tokens for the pp column (default: 34); the tg column
                        always decodes from a one-token seed, regardless of -p
-  -n <tokens>          generated tokens (default: 64, minimum 1)
+  -n <tokens>          generated tokens (default: 64, minimum 2)
   --ngl <n>            llama-bench -ngl override (default: 0, CPU-only as in the README)
   --out <dir>          results directory (default: results/)
   --quick              1 rep per thread count
@@ -147,9 +147,14 @@ case "$PP $NG $REPS $NGL" in *[!0-9\ ]*) die "-p/-n/-r/--ngl must be integers";;
 [ "$PP" -ge 1 ] && [ "$NG" -ge 1 ] && [ "$REPS" -ge 1 ] || die "token/reps values must be >= 1"
 
 # ---------- reject unsupported ranges BEFORE launching anything ----------
-# Only the buffer sizes are hard limits. The sequence window belongs to the
-# model (CTX_MAX_SEQ is a struct field filled by model_init), so an oversized
-# workload is caught by the count check below instead of a hardcoded cap.
+# With -n 1 the decode loop records the token the prefill already selected,
+# sees r15 == max_tok and jumps to .decode_done_unfed (main.asm:836) before
+# calling transformer_forward at all, yet the stats line still divides 1 by the
+# elapsed time. Zero forward passes, positive rate: not a measurable workload.
+[ "$NG" -ge 2 ] || die "-n 1 measures no decode work: main.asm:836 leaves the loop via .decode_done_unfed before any transformer_forward call, while the stats line still prints one token over the elapsed time. Use -n >= 2."
+# Only the buffer sizes are the other hard limits. The sequence window belongs
+# to the model (CTX_MAX_SEQ is a struct field filled by model_init), so an
+# oversized workload is caught by the count check below, not a hardcoded cap.
 [ "$NG" -le "$MAX_GEN_TOKENS" ] || die "-n $NG exceeds MAX_GEN_TOKENS=$MAX_GEN_TOKENS (shared/constants.inc); asm-llm would clamp or truncate the request, so the reported rate would describe work that never ran."
 [ "$PP" -le "$MAX_PROMPT_TOKENS" ] || die "-p $PP exceeds MAX_PROMPT_TOKENS=$MAX_PROMPT_TOKENS (shared/constants.inc); asm-llm would reject the prompt."
 
@@ -334,13 +339,11 @@ asm_sample() { # $1=threads $2=prefill|decode $3=expected count $4=log $5..=argv
   if [ "$th" != "-" ] && [ "$th" != "$t" ]; then
     info "$kind ran with threads=$th, requested $t — sample rejected"; return 3
   fi
-  # main.asm counts decode passes as max(tokens-1, 1): the first token comes
-  # out of the seed prefill, and a single-token request still times one pass.
+  # decode times exactly want-1 forward passes: the first token is selected by
+  # the seed prefill and the last one is recorded without a following forward
+  # pass (main.asm:836). NG >= 2 is enforced before launch, so passes >= 1.
   local passes="$want"
-  if [ "$kind" = "decode" ]; then
-    passes=$((want - 1))
-    [ "$passes" -lt 1 ] && passes=1
-  fi
+  if [ "$kind" = "decode" ]; then passes=$((want - 1)); fi
   # ms and tok/s are both printed rounded to 2 decimals, independently, from
   # different quantities (ms from ns/1e6, rate from ns directly). Compare the
   # printed rate against the interval the printed ms could represent, widened

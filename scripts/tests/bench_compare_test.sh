@@ -65,7 +65,8 @@ run_case "rejects -p above MAX_PROMPT_TOKENS"  1 "MAX_PROMPT_TOKENS"            
 # own limit, so a 200-token workload must be attempted (the binary, not the
 # harness, decides whether the model can hold it)
 run_case "allows -p 200 (model decides the window)" 0 "!sample rejected" -- "${BASE[@]}" -p 200 -t 2 -r 1 --no-warmup
-run_case "allows -n 1 (one timed decode pass)"      0 "!sample rejected" -- "${BASE[@]}" -n 1 -t 2 -r 1 --no-warmup
+# -n 1 emits a rate over zero forward passes (main.asm .decode_done_unfed)
+run_case "rejects -n 1 (zero timed forward passes)" 1 "no decode work"  -- "${BASE[@]}" -n 1 -t 2 -r 1 --no-warmup
 run_case "rejects -t above MAX_THREADS"        1 "MAX_THREADS"                  -- "${BASE[@]}" -t 128
 run_case "rejects a missing model"             1 "asmbin model not found"       -- -m "$TMP/nope" -g "$TMP/model.gguf" --asm-bin "$ASM_STUB" --llama-bench "$LB_STUB"
 run_case "rejects a non-executable asm-llm"    1 "not executable"               -- -m "$TMP/model.asmbin" -g "$TMP/model.gguf" --asm-bin "$TMP/nope" --llama-bench "$LB_STUB"
@@ -100,7 +101,7 @@ run_case "rejects a decode run that stopped early"  0 "requested 64 (early EOS s
 run_case "rejects a wrong thread count"             0 "requested 4 — sample rejected" -- STUB_ASM_THREADS=3 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "rejects a rate that contradicts count/ms" 0 "outside the interval implied by" -- STUB_ASM_RATE_SCALE=1.5 "${BASE[@]}" -t 4 -r 1 --no-warmup
 # a short measurement where ms and tok/s are rounded independently must pass
-run_case "accepts a rounded short measurement"      0 "!sample rejected" -- STUB_ASM_TG_COUNT=2 STUB_ASM_TG_MS=0.12 STUB_ASM_TG_RATE=8064.52 "${BASE[@]}" -n 2 -t 4 -r 1 --no-warmup
+run_case "accepts a rounded short measurement"      0 "!sample rejected" -- STUB_ASM_TG_COUNT=3 STUB_ASM_TG_MS=0.12 STUB_ASM_TG_RATE=16129.03 "${BASE[@]}" -n 3 -t 4 -r 1 --no-warmup
 run_case "rejects a crashed asm run"                0 "asm-llm exited 1"           -- STUB_ASM_FAIL=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "rejects a run with no stats line"         0 "no 'decode' stats line"     -- STUB_ASM_NO_STATS=1 "${BASE[@]}" -t 4 -r 1 --no-warmup
 run_case "rejects a wrong prefill count"            0 "prefill reported"           -- STUB_ASM_PP_COUNT=33 "${BASE[@]}" -t 4 -r 1 --no-warmup

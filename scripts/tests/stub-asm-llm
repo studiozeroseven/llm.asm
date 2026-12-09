@@ -47,9 +47,10 @@ tg_ms="${STUB_ASM_TG_MS:-40.00}"
 # same arithmetic as the real binary: prefill rate over prompt tokens,
 # decode rate over (n_gen - 1) timed forward passes
 pp_rate=$(awk -v c="$pp_count" -v ms="$pp_ms" -v s="$scale" 'BEGIN{printf "%.2f", (c/ms)*1e3*s}')
-# main.asm: passes = max(n_gen - 1, 1) — a 1-token request still times one pass
+# main.asm times n_gen - 1 passes; with -n 1 it performs none (it leaves the
+# loop via .decode_done_unfed) while still printing a rate — mirrored here.
 tg_passes=$((tg_count - 1))
-[ "$tg_passes" -lt 1 ] && tg_passes=1
+[ "$tg_passes" -lt 0 ] && tg_passes=0
 tg_rate=$(awk -v c="$tg_passes" -v ms="$tg_ms" -v s="$scale" 'BEGIN{printf "%.2f", (c/ms)*1e3*s}')
 [ -n "${STUB_ASM_PP_RATE:-}" ] && pp_rate="$STUB_ASM_PP_RATE"
 [ -n "${STUB_ASM_TG_RATE:-}" ] && tg_rate="$STUB_ASM_TG_RATE"
