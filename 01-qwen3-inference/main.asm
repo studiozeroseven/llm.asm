@@ -407,6 +407,11 @@ _start:
     inc     rsi
     jmp     .csv_num
 .csv_sep:
+    cmp     rax, [rbp + CTX_VOCAB_SIZE]  ; reject ids past n_vocab (was OOB read)
+    jb      .csv_store
+    mov     [rel bad_tok], rax
+    jmp     .err_token_range
+.csv_store:
     mov     [rdi + r12*4], eax
     inc     r12
     cmp     byte [rsi], ','
@@ -643,6 +648,27 @@ _start:
     lea     rsi, [rel msg_err_prompt_long]
     call    write_cstr
     mov     edi, 3
+    call    sys_exit_group
+
+; A --tokens id >= n_vocab used to index embed_tokens out of bounds and fault.
+; Now rejected before the id reaches the prompt buffer.
+.err_token_range:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_token_range]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rel bad_tok]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_err_vocab_is]
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, [rbp + CTX_VOCAB_SIZE]
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_close_nl]
+    call    write_cstr
+    mov     edi, 5
     call    sys_exit_group
 
 .err_cpu:
@@ -1155,6 +1181,8 @@ msg_err_missing_value: db "error: missing value for ", 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
 msg_err_prompt_long: db "error: prompt too long: its tokens do not fit in 8192 (MAX_PROMPT_TOKENS)", 10, 0
+msg_err_token_range: db "error: --tokens id out of range: ", 0
+msg_err_vocab_is:   db " (vocab size ", 0
 %if AVX1
 msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
 %else
@@ -1198,6 +1226,7 @@ opt_max_tok:      resq 1
 opt_threads:      resq 1
 opt_ctx_len:      resq 1
 opt_tokens_csv:   resq 1
+bad_tok:          resq 1
 opt_dump_logits:  resq 1
 opt_dump_all:     resq 1
 dump_all_fd:      resq 1
