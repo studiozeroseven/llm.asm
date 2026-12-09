@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-# bench_compare.sh — reproduce the README "llm.asm vs llama.cpp" CPU decode
-# benchmark on ANY machine, and emit a ready-to-paste markdown table.
+# bench_compare.sh — run the README "llm.asm vs llama.cpp" CPU decode
+# comparison on the local machine and write the resulting markdown table.
 #
-# Answers the standing request in issue #8 ("Request: llama-bench command and
-# script for the Q8_0 comparison table") with a script instead of a table.
+# Issue #8 ("Request: llama-bench command and script for the Q8_0 comparison
+# table") asks for the commands behind that table; this script is them.
 #
 # MATCHED WORKLOADS (one definition per column, identical work on both sides)
 # -------------------------------------------------------------------------
@@ -26,16 +26,16 @@
 # ----------------
 #   asm-llm prints "decode : NG tok in T ms" but times NG-1 forward passes
 #   (the first token comes straight out of the seed prefill). Its tok/s is
-#   passes/second, exactly like llama-bench's tg rate, which times NG passes.
-#   The 1-in-NG difference is documented rather than hidden; the harness
-#   recomputes the rate from count/ms and rejects a sample that disagrees.
+#   passes/second, like llama-bench's tg rate, which times NG passes. The
+#   1-in-NG difference is printed in the table; the harness recomputes the rate
+#   from count/ms and rejects a sample that disagrees.
 #
 # VALIDATION (result-acceptance boundary)
 # ---------------------------------------
 #   Before launching: reject ranges the binaries cannot honour — threads over
 #   MAX_THREADS and prompt/generated counts over MAX_PROMPT_TOKENS /
 #   MAX_GEN_TOKENS (buffer sizes in shared/constants.inc, which the harness
-#   mirrors). The sequence window is deliberately NOT hardcoded here:
+#   mirrors). The sequence window is not hardcoded here:
 #   CTX_MAX_SEQ is a struct offset holding the loaded model's own limit, so a
 #   fixed cap would reject workloads a larger-context model can run.
 #   After each run: the reported prefill/generated counts, the thread count
@@ -76,7 +76,7 @@ DRY_RUN=0
 
 # ---------- binary-side limits (mirror shared/constants.inc) ----------
 MAX_THREADS=64
-MAX_PROMPT_TOKENS=8192    # CTX_BUF_PROMPT / CTX_BUF_GEN element capacity
+MAX_PROMPT_TOKENS=8192    # shared/constants.inc:194-195; asm-llm clamps to these
 MAX_GEN_TOKENS=8192
 
 usage() {
